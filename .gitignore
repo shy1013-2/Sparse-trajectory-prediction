@@ -1,3 +1,47 @@
-dataset/
-saved_models/
 .codex
+
+# Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Virtual env
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.log
+logs/
+
+# Environment
+.env
+.env.*
+
+# Data and model files
+dataset/
+datasets/
+data/
+saved_models/
+checkpoints/
+runs/
+wandb/
+outputs/
+results/
+
+# Large model / binary files
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.bin
+*.h5
+*.pkl
+
+# OS files
+.DS_Store
+Thumbs.db
