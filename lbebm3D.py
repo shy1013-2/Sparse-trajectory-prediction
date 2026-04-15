@@ -112,6 +112,7 @@ def parse_args():
     parser.add_argument('--adapter_dropout', type=float, default=0.1)
     parser.add_argument('--adapter_learning_rate', type=float, default=0.001)
     parser.add_argument('--adapter_recon_coeff', type=float, default=1.0)
+    parser.add_argument('--adapter_recon_axis_weights', type=float, nargs=3, default=[1.0, 1.0, 1.0], help='x/y/z weights for sparse adapter reconstruction loss')
     parser.add_argument('--adapter_smooth_coeff', type=float, default=0.05)
     parser.add_argument('--adapter_consistency_coeff', type=float, default=1.0)
     parser.add_argument('--adapter_feature_coeff', type=float, default=0.1)
@@ -1630,6 +1631,8 @@ def main():
         total_smooth = 0.0
         total_consistency = 0.0
         total_feature = 0.0
+        total_recon_axis_sq = [0.0, 0.0, 0.0]
+        total_recon_axis_count = 0.0
         train_ade_sum = 0.0
         train_fde_sum = 0.0
         train_batch_count = 0
@@ -1665,8 +1668,17 @@ def main():
             student_future_abs = absolute_future(student_future_rel, recon_reference)
 
             missing_mask = (1.0 - valid_mask).unsqueeze(-1)
-            missing_count = missing_mask.sum().clamp_min(1.0)
-            recon_loss = (((recon_obs_abs - dense_obs_abs) ** 2) * missing_mask).sum() / (missing_count * dense_obs_abs.shape[-1])
+            axis_weights = torch.tensor(
+                args.adapter_recon_axis_weights,
+                dtype=dense_obs_abs.dtype,
+                device=dense_obs_abs.device,
+            ).view(1, 1, 3)
+            weighted_mask = missing_mask * axis_weights
+            recon_error_sq = (recon_obs_abs - dense_obs_abs) ** 2
+            recon_loss = (recon_error_sq * weighted_mask).sum() / weighted_mask.sum().clamp_min(1.0)
+            recon_axis_sq = (recon_error_sq * missing_mask).sum(dim=(0, 1))
+            recon_axis_count = missing_mask.sum().clamp_min(1.0)
+            recon_axis_rmse = torch.sqrt(recon_axis_sq / recon_axis_count)
 
             velocity = recon_obs_abs[:, 1:] - recon_obs_abs[:, :-1]
             acceleration = velocity[:, 1:] - velocity[:, :-1]
@@ -1684,6 +1696,10 @@ def main():
             total_smooth += smooth_loss.item()
             total_consistency += consistency_loss.item()
             total_feature += feature_loss.item()
+            recon_axis_sq_cpu = recon_axis_sq.detach().cpu()
+            for axis_idx in range(3):
+                total_recon_axis_sq[axis_idx] += recon_axis_sq_cpu[axis_idx].item()
+            total_recon_axis_count += missing_mask.sum().detach().cpu().item()
             batch_ade, batch_fde = compute_ade_fde(student_future_abs, future_abs)
             train_ade_sum += batch_ade
             train_fde_sum += batch_fde
@@ -1694,14 +1710,22 @@ def main():
                     '{:5d}/{:5d} '.format(i, epoch) +
                     'adapter_loss={:8.6f} '.format(loss.item()) +
                     'recon={:8.6f} '.format(recon_loss.item()) +
+                    'recon_x={:8.6f} '.format(recon_axis_rmse[0].item()) +
+                    'recon_y={:8.6f} '.format(recon_axis_rmse[1].item()) +
+                    'recon_z={:8.6f} '.format(recon_axis_rmse[2].item()) +
                     'smooth={:8.6f} '.format(smooth_loss.item()) +
                     'consistency={:8.6f} '.format(consistency_loss.item()) +
                     'feature={:8.6f} '.format(feature_loss.item())
                 )
 
+        recon_axis_count = max(total_recon_axis_count, 1.0)
+        train_recon_axis_rmse = [math.sqrt(axis_sq / recon_axis_count) for axis_sq in total_recon_axis_sq]
         return {
             'total': total_loss,
             'recon': total_recon,
+            'recon_x': train_recon_axis_rmse[0],
+            'recon_y': train_recon_axis_rmse[1],
+            'recon_z': train_recon_axis_rmse[2],
             'smooth': total_smooth,
             'consistency': total_consistency,
             'feature': total_feature,
@@ -1860,6 +1884,9 @@ def main():
             print(f"Time taken for sparse adapter {args.dataset_name} epoch {epoch}: {epoch_time:.2f} seconds")
             logger.info("Adapter Train Loss {}".format(train_stats['total']))
             logger.info("Adapter Recon Loss {}".format(train_stats['recon']))
+            logger.info("Adapter Recon RMSE X {}".format(train_stats['recon_x']))
+            logger.info("Adapter Recon RMSE Y {}".format(train_stats['recon_y']))
+            logger.info("Adapter Recon RMSE Z {}".format(train_stats['recon_z']))
             logger.info("Adapter Smooth Loss {}".format(train_stats['smooth']))
             logger.info("Adapter Consistency Loss {}".format(train_stats['consistency']))
             logger.info("Adapter Feature Loss {}".format(train_stats['feature']))

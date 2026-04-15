@@ -29,9 +29,11 @@ data/
 saved_models/
 checkpoints/
 runs/
+run_logs/
 wandb/
 outputs/
 results/
+output/
 
 # Large model / binary files
 *.pt
