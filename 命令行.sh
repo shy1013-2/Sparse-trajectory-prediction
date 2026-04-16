@@ -104,12 +104,12 @@ python -u lbebm3D.py \
   --model_path ./saved_models/lbebm3D_scene1.pt \
   --adapter_model_path ./saved_models/sparse_adapter_scene1_axisw_z3.pt \
   --device 0 \
-  --seed 3 \
   --lstm_layers 1 \
   --state_layers 3 \
   --sparse_eval_mode all \
   --sparse_baseline all \
-  | tee run_logs/test_axisw_z3.log
+  | tee run_logs/test_axisw_z3_with_recon.log
+
 
 可视化
 python visualize_sparse_pipeline.py \

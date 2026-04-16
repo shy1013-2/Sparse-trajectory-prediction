@@ -1761,11 +1761,33 @@ def main():
 
         sparse_rng = random.Random(sparse_seed) if sparse_seed is not None else None
         baselines = select_sparse_baselines(adapter is not None)
-        metrics = {name: {'ade': 0.0, 'fde': 0.0} for name in baselines}
+        metrics = {
+            name: {
+                'ade': 0.0,
+                'fde': 0.0,
+                'recon_mse': 0.0,
+                'recon_mse_x': 0.0,
+                'recon_mse_y': 0.0,
+                'recon_mse_z': 0.0,
+                'recon_bias_x': 0.0,
+                'recon_bias_y': 0.0,
+                'recon_bias_z': 0.0,
+                '_recon_sq_sum': 0.0,
+                '_recon_sq_sum_x': 0.0,
+                '_recon_sq_sum_y': 0.0,
+                '_recon_sq_sum_z': 0.0,
+                '_recon_bias_sum_x': 0.0,
+                '_recon_bias_sum_y': 0.0,
+                '_recon_bias_sum_z': 0.0,
+                '_recon_missing_count': 0.0,
+            }
+            for name in baselines
+        }
 
         for trajx in dataloader:
             dense_obs_abs, future_abs, frame_index = prepare_batch(trajx, apply_augmentation=False)
             sparse_obs_abs, valid_mask = sparse_generator.corrupt(dense_obs_abs, frame_index, rng=sparse_rng)
+            missing_mask = (1.0 - valid_mask).unsqueeze(-1)
 
             candidate_obs = {}
             if 'direct' in baselines:
@@ -1783,10 +1805,39 @@ def main():
                 overall_err, dest_err = run_backbone_batch(backbone, obs_abs, future_abs, best_of_n=best_of_n)
                 metrics[name]['ade'] += overall_err
                 metrics[name]['fde'] += dest_err
+                recon_error = (obs_abs - dense_obs_abs) * missing_mask
+                recon_error_sq = ((obs_abs - dense_obs_abs) ** 2) * missing_mask
+                recon_bias_sum = recon_error.sum(dim=(0, 1))
+                recon_sq_sum = recon_error_sq.sum(dim=(0, 1))
+                missing_count = missing_mask.sum().item()
+                metrics[name]['_recon_sq_sum'] += recon_sq_sum.sum().item()
+                metrics[name]['_recon_sq_sum_x'] += recon_sq_sum[0].item()
+                metrics[name]['_recon_sq_sum_y'] += recon_sq_sum[1].item()
+                metrics[name]['_recon_sq_sum_z'] += recon_sq_sum[2].item()
+                metrics[name]['_recon_bias_sum_x'] += recon_bias_sum[0].item()
+                metrics[name]['_recon_bias_sum_y'] += recon_bias_sum[1].item()
+                metrics[name]['_recon_bias_sum_z'] += recon_bias_sum[2].item()
+                metrics[name]['_recon_missing_count'] += missing_count
 
         for name in metrics:
             metrics[name]['ade'] /= len(dataset)
             metrics[name]['fde'] /= len(dataset)
+            missing_count = max(metrics[name]['_recon_missing_count'], 1.0)
+            metrics[name]['recon_mse'] = metrics[name]['_recon_sq_sum'] / (missing_count * 3.0)
+            metrics[name]['recon_mse_x'] = metrics[name]['_recon_sq_sum_x'] / missing_count
+            metrics[name]['recon_mse_y'] = metrics[name]['_recon_sq_sum_y'] / missing_count
+            metrics[name]['recon_mse_z'] = metrics[name]['_recon_sq_sum_z'] / missing_count
+            metrics[name]['recon_bias_x'] = metrics[name]['_recon_bias_sum_x'] / missing_count
+            metrics[name]['recon_bias_y'] = metrics[name]['_recon_bias_sum_y'] / missing_count
+            metrics[name]['recon_bias_z'] = metrics[name]['_recon_bias_sum_z'] / missing_count
+            del metrics[name]['_recon_sq_sum']
+            del metrics[name]['_recon_sq_sum_x']
+            del metrics[name]['_recon_sq_sum_y']
+            del metrics[name]['_recon_sq_sum_z']
+            del metrics[name]['_recon_bias_sum_x']
+            del metrics[name]['_recon_bias_sum_y']
+            del metrics[name]['_recon_bias_sum_z']
+            del metrics[name]['_recon_missing_count']
 
         return metrics
 
@@ -1995,6 +2046,13 @@ def main():
             for name, values in sparse_metrics.items():
                 logger.info("{}, sparse {} ADE {}".format(args.dataset_name, name, values['ade']))
                 logger.info("{}, sparse {} FDE {}".format(args.dataset_name, name, values['fde']))
+                logger.info("{}, sparse {} Recon MSE {}".format(args.dataset_name, name, values['recon_mse']))
+                logger.info("{}, sparse {} Recon MSE X {}".format(args.dataset_name, name, values['recon_mse_x']))
+                logger.info("{}, sparse {} Recon MSE Y {}".format(args.dataset_name, name, values['recon_mse_y']))
+                logger.info("{}, sparse {} Recon MSE Z {}".format(args.dataset_name, name, values['recon_mse_z']))
+                logger.info("{}, sparse {} Recon Bias X {}".format(args.dataset_name, name, values['recon_bias_x']))
+                logger.info("{}, sparse {} Recon Bias Y {}".format(args.dataset_name, name, values['recon_bias_y']))
+                logger.info("{}, sparse {} Recon Bias Z {}".format(args.dataset_name, name, values['recon_bias_z']))
 
     if args.visualize_sparse_pipeline:
         visualize_sparse_pipeline(args)
