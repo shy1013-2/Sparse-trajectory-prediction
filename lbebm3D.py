@@ -34,6 +34,17 @@ from PIL import Image
 from thop import profile
 
 
+def str2bool(value):
+    if isinstance(value, bool):
+        return value
+    lowered = value.lower()
+    if lowered in {'true', '1', 'yes', 'y'}:
+        return True
+    if lowered in {'false', '0', 'no', 'n'}:
+        return False
+    raise argparse.ArgumentTypeError('Boolean value expected.')
+
+
 def parse_args():
 
     parser = argparse.ArgumentParser()
@@ -121,9 +132,19 @@ def parse_args():
     parser.add_argument('--sparse_min_burst', type=int, default=2)
     parser.add_argument('--sparse_max_burst', type=int, default=6)
     parser.add_argument('--sparse_keep_ends', type=bool, default=True)
+    parser.add_argument('--fixed_sparse_val', type=str2bool, nargs='?', const=True, default=True, help='reuse the same sparse corruption pattern for every validation epoch')
+    parser.add_argument('--fixed_sparse_test', type=str2bool, nargs='?', const=True, default=True, help='reuse the same sparse corruption pattern for evaluation')
+    parser.add_argument('--sparse_val_seed', type=int, default=17)
+    parser.add_argument('--sparse_eval_seed', type=int, default=23)
     parser.add_argument('--min_valid_points', type=int, default=3)
     parser.add_argument('--sparse_eval_mode', type=str, default='all', choices=['dense', 'sparse', 'all'])
     parser.add_argument('--sparse_baseline', type=str, default='all', choices=['all', 'direct', 'linear', 'adapter'])
+    parser.add_argument('--early_stop_patience', type=int, default=10)
+    parser.add_argument('--early_stop_min_epochs', type=int, default=20)
+    parser.add_argument('--early_stop_min_delta', type=float, default=0.005)
+    parser.add_argument('--adapter_plateau_patience', type=int, default=4)
+    parser.add_argument('--adapter_plateau_factor', type=float, default=0.5)
+    parser.add_argument('--adapter_plateau_min_lr', type=float, default=1e-6)
     parser.add_argument('--visualize_sparse_pipeline', action='store_true', help='visualize a single sparse trajectory sample')
     parser.add_argument('--visualize_split', type=str, default='test', choices=['train', 'val', 'test'])
     parser.add_argument('--sample_index', type=int, default=0)
@@ -1733,17 +1754,18 @@ def main():
             'train_fde': train_fde_sum / max(train_batch_count, 1),
         }
 
-    def test_sparse(backbone, adapter, dataloader, dataset, best_of_n=20):
+    def test_sparse(backbone, adapter, dataloader, dataset, best_of_n=20, sparse_seed=None):
         backbone.eval()
         if adapter is not None:
             adapter.eval()
 
+        sparse_rng = random.Random(sparse_seed) if sparse_seed is not None else None
         baselines = select_sparse_baselines(adapter is not None)
         metrics = {name: {'ade': 0.0, 'fde': 0.0} for name in baselines}
 
         for trajx in dataloader:
             dense_obs_abs, future_abs, frame_index = prepare_batch(trajx, apply_augmentation=False)
-            sparse_obs_abs, valid_mask = sparse_generator.corrupt(dense_obs_abs, frame_index)
+            sparse_obs_abs, valid_mask = sparse_generator.corrupt(dense_obs_abs, frame_index, rng=sparse_rng)
 
             candidate_obs = {}
             if 'direct' in baselines:
@@ -1853,15 +1875,25 @@ def main():
         ).double().cuda()
 
         optimizer = optim.Adam(adapter.parameters(), lr=args.adapter_learning_rate)
-        scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=args.lr_decay_step_size, gamma=args.lr_decay_gamma)
+        scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer,
+            mode='min',
+            factor=args.adapter_plateau_factor,
+            patience=args.adapter_plateau_patience,
+            min_lr=args.adapter_plateau_min_lr,
+        )
         best_sparse_ade = float('inf')
+        best_sparse_fde = float('inf')
+        best_epoch = -1
+        epochs_without_improve = 0
         curve_path = os.path.join(output_dir, f'{args.dataset_name}_sparse_adapter_ade_fde.png')
         metric_history = {'train_ade': [], 'train_fde': [], 'val_ade': [], 'val_fde': []}
+        val_sparse_seed = args.sparse_val_seed if args.fixed_sparse_val else None
 
         for epoch in range(args.num_epochs):
             start_time = time.time()
             train_stats = train_sparse_adapter(backbone, adapter, optimizer, epoch)
-            sparse_metrics = test_sparse(backbone, adapter, val_dl, val_dataset, best_of_n=args.n_values)
+            sparse_metrics = test_sparse(backbone, adapter, val_dl, val_dataset, best_of_n=args.n_values, sparse_seed=val_sparse_seed)
             dense_ade, dense_fde = test(backbone, val_dl, val_dataset, args.sub_goal_indexes, args.n_values)
             adapter_metrics = sparse_metrics['adapter']
             metric_history['train_ade'].append(train_stats['train_ade'])
@@ -1869,16 +1901,26 @@ def main():
             metric_history['val_ade'].append(adapter_metrics['ade'])
             metric_history['val_fde'].append(adapter_metrics['fde'])
             plot_metric_curves(metric_history, f'{args.dataset_name} Sparse Adapter ADE/FDE', curve_path)
+            scheduler.step(adapter_metrics['ade'])
 
-            if adapter_metrics['ade'] < best_sparse_ade:
+            improved = adapter_metrics['ade'] < (best_sparse_ade - args.early_stop_min_delta)
+            if improved:
                 best_sparse_ade = adapter_metrics['ade']
+                best_sparse_fde = adapter_metrics['fde']
+                best_epoch = epoch
+                epochs_without_improve = 0
                 ensure_parent_dir(args.adapter_model_path)
                 torch.save({
                     'adapter_state_dict': adapter.state_dict(),
                     'optimizer_state_dict': optimizer.state_dict(),
                     'backbone_model_path': args.model_path,
+                    'best_epoch': best_epoch,
+                    'best_val_ade': best_sparse_ade,
+                    'best_val_fde': best_sparse_fde,
                 }, args.adapter_model_path)
                 print("Saved sparse adapter to:\n{}".format(args.adapter_model_path))
+            elif epoch + 1 >= args.early_stop_min_epochs:
+                epochs_without_improve += 1
 
             epoch_time = time.time() - start_time
             print(f"Time taken for sparse adapter {args.dataset_name} epoch {epoch}: {epoch_time:.2f} seconds")
@@ -1900,9 +1942,23 @@ def main():
             logger.info("Val Sparse Linear FDE {}".format(sparse_metrics.get('linear', {}).get('fde', float('nan'))))
             logger.info("Val Sparse Adapter ADE {}".format(adapter_metrics['ade']))
             logger.info("Val Sparse Adapter FDE {}".format(adapter_metrics['fde']))
+            logger.info("Best Sparse Adapter ADE {}".format(best_sparse_ade))
+            logger.info("Best Sparse Adapter FDE {}".format(best_sparse_fde))
+            logger.info("Best Epoch {}".format(best_epoch))
+            logger.info("Early Stop Counter {}".format(epochs_without_improve))
+            logger.info("Adapter LR {}".format(optimizer.param_groups[0]['lr']))
             logger.info("Sparse Adapter Curve {}".format(curve_path))
 
-            scheduler.step()
+            if epoch + 1 >= args.early_stop_min_epochs and epochs_without_improve >= args.early_stop_patience:
+                logger.info(
+                    "Early stopping triggered at epoch {}. Best epoch: {}, best val ADE: {}, best val FDE: {}".format(
+                        epoch,
+                        best_epoch,
+                        best_sparse_ade,
+                        best_sparse_fde,
+                    )
+                )
+                break
 
     def run_eval(args):
         backbone = build_backbone()
@@ -1934,7 +1990,8 @@ def main():
             logger.info("{}, dense test FDE {}".format(args.dataset_name, dense_fde))
 
         if args.sparse_eval_mode in ['sparse', 'all']:
-            sparse_metrics = test_sparse(backbone, adapter, test_dl, test_dataset, best_of_n=args.n_values)
+            test_sparse_seed = args.sparse_eval_seed if args.fixed_sparse_test else None
+            sparse_metrics = test_sparse(backbone, adapter, test_dl, test_dataset, best_of_n=args.n_values, sparse_seed=test_sparse_seed)
             for name, values in sparse_metrics.items():
                 logger.info("{}, sparse {} ADE {}".format(args.dataset_name, name, values['ade']))
                 logger.info("{}, sparse {} FDE {}".format(args.dataset_name, name, values['fde']))

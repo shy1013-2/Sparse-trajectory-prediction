@@ -83,8 +83,9 @@ class SparseObservationGenerator:
         end = seq_len - 1 if self.keep_ends and seq_len > 1 else seq_len
         return list(range(start, end))
 
-    def corrupt(self, obs_xyz, frame_index):
+    def corrupt(self, obs_xyz, frame_index, rng=None):
         del frame_index  # frame_index is kept for interface symmetry.
+        rng = rng if rng is not None else random
 
         batch_size, seq_len, _ = obs_xyz.shape
         valid_mask = torch.ones(batch_size, seq_len, dtype=obs_xyz.dtype, device=obs_xyz.device)
@@ -98,14 +99,14 @@ class SparseObservationGenerator:
 
             random_drop_count = int(len(candidate_ids) * self.random_rate)
             if random_drop_count > 0:
-                random_ids = random.sample(candidate_ids, k=min(random_drop_count, len(candidate_ids)))
+                random_ids = rng.sample(candidate_ids, k=min(random_drop_count, len(candidate_ids)))
                 sample_mask[random_ids] = False
 
             cursor = candidate_ids[0]
             candidate_max = candidate_ids[-1]
             while cursor <= candidate_max:
-                if cursor in candidate_ids and random.random() < self.burst_rate:
-                    burst_len = random.randint(self.min_burst, self.max_burst)
+                if cursor in candidate_ids and rng.random() < self.burst_rate:
+                    burst_len = rng.randint(self.min_burst, self.max_burst)
                     burst_end = min(cursor + burst_len, candidate_max + 1)
                     sample_mask[cursor:burst_end] = False
                     cursor = burst_end

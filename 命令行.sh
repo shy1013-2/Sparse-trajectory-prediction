@@ -84,3 +84,41 @@ python -u lbebm3D.py \
   --fixed_sparse_test true \
   --sparse_eval_seed 23 \
   | tee run_logs/stage3_scene1_test_v3.log
+
+适配器训练
+python -u lbebm3D.py \
+  --use_sparse_adapter \
+  --dataset_name 3Dscene1 \
+  --model_path ./saved_models/lbebm3D_scene1.pt \
+  --adapter_model_path ./saved_models/sparse_adapter_scene1_axisw_z4.pt \
+  --device 0 \
+  --lstm_layers 1 \
+  --state_layers 3 \
+  --adapter_recon_axis_weights 1 1 3
+
+适配器测试
+python -u lbebm3D.py \
+  --test_mode \
+  --use_sparse_adapter \
+  --dataset_name 3Dscene1 \
+  --model_path ./saved_models/lbebm3D_scene1.pt \
+  --adapter_model_path ./saved_models/sparse_adapter_scene1_axisw_z3.pt \
+  --device 0 \
+  --seed 3 \
+  --lstm_layers 1 \
+  --state_layers 3 \
+  --sparse_eval_mode all \
+  --sparse_baseline all \
+  | tee run_logs/test_axisw_z3.log
+
+可视化
+python visualize_sparse_pipeline.py \
+  --trajectory_file ./dataset/3Dscene1/test/3D_scene01_test01.txt \
+  --agent_id 2 \
+  --model_path ./saved_models/lbebm3D_scene1.pt \
+  --adapter_model_path ./saved_models/sparse_adapter_scene1.pt \
+  --state_layers 3 \
+  --n_values 20 \
+  --max_frames_to_record 120 \
+  --viz_output_dir ./output/viz_axisw_old_agent2
+
