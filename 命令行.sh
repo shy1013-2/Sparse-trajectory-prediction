@@ -113,12 +113,12 @@ python -u lbebm3D.py \
 
 可视化
 python visualize_sparse_pipeline.py \
-  --trajectory_file ./dataset/3Dscene1/test/3D_scene01_test01.txt \
+  --trajectory_file ./dataset/3Dscene5/test/3D_scene05_test01.txt \
   --agent_id 2 \
   --model_path ./saved_models/lbebm3D_scene1.pt \
-  --adapter_model_path ./saved_models/sparse_adapter_scene1.pt \
+  --adapter_model_path ./saved_models/sparse_adapter_scene1_axisw_z3.pt \
   --state_layers 3 \
   --n_values 20 \
   --max_frames_to_record 120 \
-  --viz_output_dir ./output/viz_axisw_old_agent2
+  --viz_output_dir ./output/viz_axisw_z3_agent2_scence5
 

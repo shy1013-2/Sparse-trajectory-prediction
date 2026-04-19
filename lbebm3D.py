@@ -117,6 +117,7 @@ def parse_args():
     parser.add_argument('--lstm_layers', type=int, default=1)
     parser.add_argument('--state_layers', type=int, default=3)
     parser.add_argument('--use_sparse_adapter', action='store_true', help='enable sparse trajectory adapter pipeline')
+    parser.add_argument('--sparse_direct_mode', action='store_true', help='enable direct sparse trajectory prediction without completion')
     parser.add_argument('--adapter_model_path', type=str, default='saved_models/sparse_adapter_scene1.pt')
     parser.add_argument('--adapter_hidden_dim', type=int, default=64)
     parser.add_argument('--adapter_num_layers', type=int, default=2)
@@ -145,6 +146,11 @@ def parse_args():
     parser.add_argument('--adapter_plateau_patience', type=int, default=4)
     parser.add_argument('--adapter_plateau_factor', type=float, default=0.5)
     parser.add_argument('--adapter_plateau_min_lr', type=float, default=1e-6)
+    parser.add_argument('--sparse_direct_model_path', type=str, default='saved_models/sparse_direct_scene1.pt')
+    parser.add_argument('--sparse_direct_hidden_dim', type=int, default=64)
+    parser.add_argument('--sparse_direct_num_layers', type=int, default=1)
+    parser.add_argument('--sparse_direct_dropout', type=float, default=0.1)
+    parser.add_argument('--sparse_direct_freeze_future_head', action='store_true', help='initialize sparse-direct model from --model_path and freeze all modules except the sparse past encoder')
     parser.add_argument('--visualize_sparse_pipeline', action='store_true', help='visualize a single sparse trajectory sample')
     parser.add_argument('--visualize_split', type=str, default='test', choices=['train', 'val', 'test'])
     parser.add_argument('--sample_index', type=int, default=0)
@@ -219,6 +225,8 @@ def main():
     copy_source(__file__, output_dir)
 
     args = parse_args()
+    if args.use_sparse_adapter and args.sparse_direct_mode:
+        raise ValueError("--use_sparse_adapter and --sparse_direct_mode are mutually exclusive.")
     set_gpu(args.device)
     set_cuda(deterministic=args.gpu_deterministic)
     set_seed(args.seed)
@@ -356,6 +364,29 @@ def main():
             return x
 
 
+    class SparsePastEncoder(nn.Module):
+        def __init__(self, input_dim, hidden_dim, output_dim, num_layers=1, dropout=0.1):
+            super(SparsePastEncoder, self).__init__()
+            self.hidden_dim = hidden_dim
+            self.gru = nn.GRU(
+                input_size=input_dim,
+                hidden_size=hidden_dim,
+                num_layers=num_layers,
+                batch_first=True,
+                dropout=dropout if num_layers > 1 else 0.0,
+            )
+            self.proj = nn.Sequential(
+                nn.Linear(hidden_dim, hidden_dim),
+                nn.ReLU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, output_dim),
+            )
+
+        def forward(self, x):
+            encoded, _ = self.gru(x)
+            return self.proj(encoded[:, -1, :])
+
+
     class ReplayMemory(object):
         def __init__(self, capacity):
             self.capacity = capacity
@@ -387,10 +418,19 @@ def main():
                     zdim, 
                     sigma, 
                     past_length, 
-                    future_length):
+                    future_length,
+                    sparse_direct=False,
+                    past_input_dim=3,
+                    sparse_hidden_dim=64,
+                    sparse_num_layers=1,
+                    sparse_dropout=0.1):
             super(LBEBM3D, self).__init__()
             self.zdim = zdim
             self.sigma = sigma
+            self.past_length = past_length
+            self.future_length = future_length
+            self.sparse_direct = sparse_direct
+            self.past_input_dim = past_input_dim
             self.nonlocal_pools = args.nonlocal_pools
             self.lstm_layers = args.lstm_layers
             self.state_layers = args.state_layers
@@ -399,7 +439,16 @@ def main():
             non_local_g_size = args.non_local_g_size
             non_local_theta_size = args.non_local_theta_size
 
-            self.encoder_past = MLP(input_dim=past_length*3, output_dim=fdim, hidden_size=enc_past_size)
+            if self.sparse_direct:
+                self.encoder_past = SparsePastEncoder(
+                    input_dim=past_input_dim,
+                    hidden_dim=sparse_hidden_dim,
+                    output_dim=fdim,
+                    num_layers=sparse_num_layers,
+                    dropout=sparse_dropout,
+                )
+            else:
+                self.encoder_past = MLP(input_dim=past_length*3, output_dim=fdim, hidden_size=enc_past_size)
             self.encoder_dest = MLP(input_dim=len(args.sub_goal_indexes)*3, output_dim=fdim, hidden_size=enc_dest_size)
             self.encoder_latent = MLP(input_dim=2*fdim, output_dim=2*zdim, hidden_size=enc_latent_size)
 
@@ -446,9 +495,20 @@ def main():
             self.scale_weight_y.data.fill_(15)
             self.scale_weight_z.data.fill_(15)
 
+        def encode_past(self, past):
+            if self.sparse_direct:
+                past_seq = past.reshape(-1, self.past_length, self.past_input_dim)
+                return self.encoder_past(past_seq)
+            return self.encoder_past(past)
+
+        def get_past_xyz(self, past):
+            if self.sparse_direct:
+                return past.reshape(-1, self.past_length, self.past_input_dim)[:, :, :3]
+            return past.reshape(-1, past.shape[-1] // 3, 3)
+
         def forward(self, x, dest=None, mask=None, iteration=1, y=None):
             
-            ftraj = self.encoder_past(x)
+            ftraj = self.encode_past(x)
 
             if mask:
                 for _ in range(self.nonlocal_pools):
@@ -527,7 +587,7 @@ def main():
                         pred_future_y_refine += offset_y
                         pred_future_z_refine += offset_z
                     #  construct x, y, z
-                    trans_x = x.reshape(-1, x.shape[-1]//3, 3)
+                    trans_x = self.get_past_xyz(x)
                     tem_x = torch.cat((trans_x[:,:,0], pred_future_x_refine),dim=-1)
                     tem_y = torch.cat((trans_x[:,:,1], pred_future_y_refine),dim=-1)
                     tem_z = torch.cat((trans_x[:,:,2], pred_future_z_refine),dim=-1)
@@ -617,7 +677,7 @@ def main():
 
 
         def predict(self, past, generated_dest):
-            ftraj = self.encoder_past(past)
+            ftraj = self.encode_past(past)
             generated_dest_features = self.encoder_dest(generated_dest)
             prediction_features = torch.cat((ftraj, generated_dest_features), dim=1)
 
@@ -632,7 +692,7 @@ def main():
                     interpolated_future_z = interpolated_future_z + offset_z
                 
                 #  construct x, y, z
-                trans_x = past.reshape(-1, past.shape[-1]//3, 3)
+                trans_x = self.get_past_xyz(past)
                 tem_x = torch.cat((trans_x[:,:,0], interpolated_future_x),dim=-1)
                 tem_y = torch.cat((trans_x[:,:,1], interpolated_future_y),dim=-1)
                 tem_z = torch.cat((trans_x[:,:,2], interpolated_future_z),dim=-1)
@@ -949,10 +1009,34 @@ def main():
             module.load_state_dict(ckpt)
         return ckpt
 
+    def load_partial_checkpoint(module, ckpt_path, state_key='model_state_dict', skip_prefixes=()):
+        ckpt = torch.load(ckpt_path, map_location=torch.device('cuda'))
+        if isinstance(ckpt, dict) and state_key in ckpt:
+            source_state = ckpt[state_key]
+        else:
+            source_state = ckpt
+
+        target_state = module.state_dict()
+        matched_state = {}
+        for key, value in source_state.items():
+            if any(key.startswith(prefix) for prefix in skip_prefixes):
+                continue
+            if key in target_state and target_state[key].shape == value.shape:
+                matched_state[key] = value
+
+        target_state.update(matched_state)
+        module.load_state_dict(target_state)
+        return ckpt, matched_state.keys()
+
     def freeze_module(module):
         module.eval()
         for param in module.parameters():
             param.requires_grad = False
+
+    def freeze_except(module, trainable_prefixes):
+        module.train()
+        for name, param in module.named_parameters():
+            param.requires_grad = any(name.startswith(prefix) for prefix in trainable_prefixes)
 
     def prepare_batch(trajx, apply_augmentation=False):
         x = trajx['src'][:, :, :3].clone()
@@ -971,17 +1055,51 @@ def main():
     def extract_subgoals(future_rel):
         return future_rel[:, args.sub_goal_indexes, :].contiguous().view(future_rel.size(0), -1)
 
+    def compute_time_features(frame_index):
+        relative_time = frame_index - frame_index[:, :1]
+        relative_time = relative_time / relative_time[:, -1:].clamp_min(1.0)
+        delta_t = torch.zeros_like(relative_time)
+        delta_t[:, 1:] = frame_index[:, 1:] - frame_index[:, :-1]
+        delta_t = delta_t / delta_t[:, 1:].amax(dim=1, keepdim=True).clamp_min(1.0)
+        return relative_time, delta_t
+
+    def gather_last_valid_reference(observed_abs, valid_mask):
+        seq_len = valid_mask.shape[1]
+        frame_ids = torch.arange(seq_len, device=valid_mask.device).view(1, -1)
+        masked_ids = torch.where(valid_mask > 0.5, frame_ids, torch.zeros_like(frame_ids))
+        last_valid_idx = masked_ids.max(dim=1).values.long()
+        batch_ids = torch.arange(observed_abs.shape[0], device=observed_abs.device)
+        return observed_abs[batch_ids, last_valid_idx].unsqueeze(1)
+
     def convert_to_relative(observed_abs, future_abs):
         reference = observed_abs[:, -1:, :]
         observed_rel = (observed_abs - reference) * args.data_scale
         future_rel = (future_abs - reference) * args.data_scale
         return observed_rel, future_rel, reference
 
+    def prepare_sparse_direct_inputs(observed_abs, future_abs, frame_index, valid_mask):
+        valid_mask = valid_mask.to(observed_abs.dtype)
+        reference = gather_last_valid_reference(observed_abs, valid_mask)
+        observed_rel = (observed_abs - reference) * args.data_scale
+        observed_rel = observed_rel * valid_mask.unsqueeze(-1)
+        future_rel = (future_abs - reference) * args.data_scale
+        relative_time, delta_t = compute_time_features(frame_index)
+        sparse_features = torch.cat(
+            (
+                observed_rel,
+                valid_mask.unsqueeze(-1),
+                relative_time.unsqueeze(-1),
+                delta_t.unsqueeze(-1),
+            ),
+            dim=-1,
+        )
+        return sparse_features.contiguous().view(observed_abs.size(0), -1), future_rel, reference
+
     def absolute_future(relative_future, reference):
         return relative_future.view(-1, args.future_length, 3) / args.data_scale + reference
 
     def predict_future_from_dest(model, past, generated_dest):
-        ftraj = model.encoder_past(past)
+        ftraj = model.encode_past(past)
         generated_dest_features = model.encoder_dest(generated_dest)
         prediction_features = torch.cat((ftraj, generated_dest_features), dim=1)
 
@@ -995,7 +1113,7 @@ def main():
                 interpolated_future_y = interpolated_future_y + offset_y
                 interpolated_future_z = interpolated_future_z + offset_z
 
-            trans_x = past.reshape(-1, past.shape[-1] // 3, 3)
+            trans_x = model.get_past_xyz(past)
             tem_x = torch.cat((trans_x[:, :, 0], interpolated_future_x), dim=-1)
             tem_y = torch.cat((trans_x[:, :, 1], interpolated_future_y), dim=-1)
             tem_z = torch.cat((trans_x[:, :, 2], interpolated_future_z), dim=-1)
@@ -1084,6 +1202,41 @@ def main():
         best_dest_err /= args.data_scale
         return overall_err, best_dest_err
 
+    def run_sparse_direct_batch(model, observed_abs, future_abs, frame_index, valid_mask, best_of_n=20):
+        sparse_features, future_rel, reference = prepare_sparse_direct_inputs(observed_abs, future_abs, frame_index, valid_mask)
+        sparse_features = sparse_features.double().cuda()
+        future_rel = future_rel.double().cuda()
+        reference = reference.double().cuda()
+        future_np = future_rel.detach().cpu().numpy()
+
+        plan = future_np[:, args.sub_goal_indexes, :].reshape(future_np.shape[0], -1)
+        all_plan_errs = []
+        all_plans = []
+
+        for _ in range(best_of_n):
+            plan_recon = model.forward(sparse_features, mask=None)
+            plan_recon = plan_recon.detach().cpu().numpy()
+            all_plans.append(plan_recon)
+            all_plan_errs.append(np.linalg.norm(plan_recon - plan, axis=-1))
+
+        all_plan_errs = np.array(all_plan_errs)
+        all_plans = np.array(all_plans)
+        indices = np.argmin(all_plan_errs, axis=0)
+        best_plan = all_plans[indices, np.arange(sparse_features.shape[0]), :]
+
+        best_dest_err = np.linalg.norm(best_plan[:, -3:] - plan[:, -3:], axis=1).sum()
+
+        best_plan = torch.DoubleTensor(best_plan).cuda()
+        interpolated_future_rel = model.predict(sparse_features, best_plan)
+        predicted_future_abs = absolute_future(interpolated_future_rel, reference)
+        overall_err = np.linalg.norm(
+            future_abs.detach().cpu().numpy() - predicted_future_abs.detach().cpu().numpy(),
+            axis=-1,
+        ).mean(axis=-1).sum()
+
+        best_dest_err /= args.data_scale
+        return overall_err, best_dest_err
+
     def select_sparse_baselines(adapter_available):
         if adapter_available and not args.test_mode:
             return ['direct', 'linear', 'adapter']
@@ -1106,6 +1259,26 @@ def main():
             args.sigma,
             args.past_length,
             args.future_length)
+        return model.double().cuda()
+
+    def build_sparse_direct_model():
+        model = LBEBM3D(
+            args.enc_past_size,
+            args.enc_dest_size,
+            args.enc_latent_size,
+            args.dec_size,
+            args.predictor_hidden_size,
+            args.fdim,
+            args.zdim,
+            args.sigma,
+            args.past_length,
+            args.future_length,
+            sparse_direct=True,
+            past_input_dim=6,
+            sparse_hidden_dim=args.sparse_direct_hidden_dim,
+            sparse_num_layers=args.sparse_direct_num_layers,
+            sparse_dropout=args.sparse_direct_dropout,
+        )
         return model.double().cuda()
 
     def compute_ade_fde(predicted_future, future_target):
@@ -1754,13 +1927,85 @@ def main():
             'train_fde': train_fde_sum / max(train_batch_count, 1),
         }
 
-    def test_sparse(backbone, adapter, dataloader, dataset, best_of_n=20, sparse_seed=None):
+    def train_sparse_direct(model, optimizer, epoch):
+        model.train()
+        train_loss, total_dest_loss, total_future_loss, total_offset_loss = 0, 0, 0, 0
+        train_ade_sum, train_fde_sum, train_batch_count = 0.0, 0.0, 0
+        criterion = nn.MSELoss()
+
+        for i, trajx in enumerate(tr_dl):
+            observed_abs, future_abs, frame_index = prepare_batch(trajx, apply_augmentation=True)
+            _, valid_mask = sparse_generator.corrupt(observed_abs, frame_index)
+            sparse_past, future_rel, reference = prepare_sparse_direct_inputs(observed_abs, future_abs, frame_index, valid_mask)
+
+            sparse_past = sparse_past.double().cuda()
+            future_rel = future_rel.double().cuda()
+            future_abs = future_abs.double().cuda()
+            reference = reference.double().cuda()
+
+            dest = extract_subgoals(future_rel)
+            future = future_rel.view(future_rel.size(0), -1)
+
+            torch.autograd.set_detect_anomaly(True)
+
+            dest_recon_x, dest_recon_y, dest_recon_z, mu, var, interpolated_future_x, interpolated_future_y, interpolated_future_z, \
+            cd, en_pos, en_neg, pcd, offset_x, offset_y, offset_z = model.forward(sparse_past, dest=dest, mask=None, iteration=i)
+
+            optimizer.zero_grad()
+            dest_x_loss, dest_y_loss, dest_z_loss, future_x_loss, future_y_loss, future_z_loss, kld, subgoal_x_reg, subgoal_y_reg, subgoal_z_reg, offset_x_loss, offset_y_loss, offset_z_loss \
+                = calculate_loss_3dtraj_3d_offset(dest, dest_recon_x, dest_recon_y, dest_recon_z, mu, var, criterion, future, interpolated_future_x, interpolated_future_y, interpolated_future_z, args.sub_goal_indexes, offset_x, offset_y, offset_z)
+
+            loss = args.dest_loss_coeff * (dest_x_loss + dest_y_loss + dest_z_loss) + args.future_loss_coeff * (future_x_loss + future_y_loss + future_z_loss) \
+                + args.kld_coeff * kld + cd + (subgoal_x_reg + subgoal_y_reg + subgoal_z_reg) + (offset_x_loss + offset_y_loss + offset_z_loss)
+
+            loss.backward()
+
+            train_loss += loss.item()
+            total_dest_loss += (dest_x_loss.item()+dest_y_loss.item()+dest_z_loss.item())
+            total_future_loss += (future_x_loss.item()+future_y_loss.item()+future_z_loss.item())
+            total_offset_loss += (offset_x_loss.item()+offset_y_loss.item()+offset_z_loss.item())
+            optimizer.step()
+
+            if (i+1) % args.print_log == 0:
+                logger.info('{:5d}/{:5d} '.format(i, epoch) +
+                            'dest_loss={:8.6f} '.format(dest_x_loss.item()+dest_y_loss.item()+dest_z_loss.item()) +
+                            'future_loss={:8.6f} '.format(future_x_loss.item()+future_y_loss.item()+future_z_loss.item()) +
+                            'offset_loss={:8.6f} '.format(offset_x_loss.item()+offset_y_loss.item()+offset_z_loss.item()) +
+                            'kld={:8.6f} '.format(kld.item()) +
+                            'cd={:8.6f} '.format(cd.item()) +
+                            'en_pos={:8.6f} '.format(en_pos.item()) +
+                            'en_neg={:8.6f} '.format(en_neg.item()) +
+                            'pcd={} '.format(pcd) +
+                            'subgoal_reg={} '.format((subgoal_x_reg+subgoal_y_reg+subgoal_z_reg).detach().cpu().numpy())
+                )
+
+            with torch.no_grad():
+                generated_dest_xyz = torch.cat(
+                    (
+                        dest_recon_x.unsqueeze(2),
+                        dest_recon_y.unsqueeze(2),
+                        dest_recon_z.unsqueeze(2),
+                    ),
+                    dim=-1,
+                ).view(future_rel.size(0), -1)
+                predicted_future_rel = model.predict(sparse_past, generated_dest_xyz)
+                predicted_future_abs = absolute_future(predicted_future_rel, reference)
+                batch_ade, batch_fde = compute_ade_fde(predicted_future_abs, future_abs)
+            train_ade_sum += batch_ade
+            train_fde_sum += batch_fde
+            train_batch_count += 1
+
+        train_ade = train_ade_sum / max(train_batch_count, 1)
+        train_fde = train_fde_sum / max(train_batch_count, 1)
+        return train_loss, total_dest_loss, total_future_loss, train_ade, train_fde
+
+    def test_sparse(backbone, adapter, dataloader, dataset, best_of_n=20, sparse_seed=None, baselines_override=None):
         backbone.eval()
         if adapter is not None:
             adapter.eval()
 
         sparse_rng = random.Random(sparse_seed) if sparse_seed is not None else None
-        baselines = select_sparse_baselines(adapter is not None)
+        baselines = baselines_override if baselines_override is not None else select_sparse_baselines(adapter is not None)
         metrics = {
             name: {
                 'ade': 0.0,
@@ -1841,8 +2086,98 @@ def main():
 
         return metrics
 
+    def test_sparse_direct(model, dataloader, dataset, best_of_n=20, sparse_seed=None):
+        model.eval()
+        total_dense_err = 0.0
+        total_dense_dest_err = 0.0
+        total_sparse_err = 0.0
+        total_sparse_dest_err = 0.0
+        sparse_rng = random.Random(sparse_seed) if sparse_seed is not None else None
+
+        for trajx in dataloader:
+            observed_abs, future_abs, frame_index = prepare_batch(trajx, apply_augmentation=False)
+            dense_valid_mask = torch.ones(observed_abs.shape[:2], dtype=observed_abs.dtype, device=observed_abs.device)
+            sparse_valid_mask = sparse_generator.corrupt(observed_abs, frame_index, rng=sparse_rng)[1]
+
+            dense_err, dense_dest_err = run_sparse_direct_batch(model, observed_abs, future_abs, frame_index, dense_valid_mask, best_of_n=best_of_n)
+            sparse_err, sparse_dest_err = run_sparse_direct_batch(model, observed_abs, future_abs, frame_index, sparse_valid_mask, best_of_n=best_of_n)
+
+            total_dense_err += dense_err
+            total_dense_dest_err += dense_dest_err
+            total_sparse_err += sparse_err
+            total_sparse_dest_err += sparse_dest_err
+
+        total_dense_err /= len(dataset)
+        total_dense_dest_err /= len(dataset)
+        total_sparse_err /= len(dataset)
+        total_sparse_dest_err /= len(dataset)
+        return {
+            'dense_ade': total_dense_err,
+            'dense_fde': total_dense_dest_err,
+            'sparse_direct_causal_ade': total_sparse_err,
+            'sparse_direct_causal_fde': total_sparse_dest_err,
+        }
+
 
     def run_training(args):
+        if args.sparse_direct_mode:
+            model = build_sparse_direct_model()
+            if args.sparse_direct_freeze_future_head:
+                if not os.path.exists(args.model_path):
+                    raise FileNotFoundError("Sparse-direct freezing requires an existing dense checkpoint in --model_path.")
+                _, matched_keys = load_partial_checkpoint(model, args.model_path, skip_prefixes=('encoder_past',))
+                freeze_except(model, trainable_prefixes=('encoder_past',))
+                logger.info("Sparse-direct initialized from {} with {} shared parameters.".format(args.model_path, len(list(matched_keys))))
+
+            curve_path = os.path.join(output_dir, f'{args.dataset_name}_sparse_direct_ade_fde.png')
+            metric_history = {'train_ade': [], 'train_fde': [], 'val_ade': [], 'val_fde': []}
+            optimizer = optim.Adam(filter(lambda param: param.requires_grad, model.parameters()), lr=args.learning_rate)
+            scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=args.lr_decay_step_size, gamma=args.lr_decay_gamma)
+
+            best_val_ade = float('inf')
+            best_val_fde = float('inf')
+            val_sparse_seed = args.sparse_val_seed if args.fixed_sparse_val else None
+
+            for epoch in range(args.num_epochs):
+                start_time = time.time()
+                train_loss, dest_loss, overall_loss, train_ade, train_fde = train_sparse_direct(model, optimizer, epoch)
+                sparse_direct_metrics = test_sparse_direct(model, val_dl, val_dataset, args.n_values, sparse_seed=val_sparse_seed)
+                metric_history['train_ade'].append(train_ade)
+                metric_history['train_fde'].append(train_fde)
+                metric_history['val_ade'].append(sparse_direct_metrics['sparse_direct_causal_ade'])
+                metric_history['val_fde'].append(sparse_direct_metrics['sparse_direct_causal_fde'])
+                plot_metric_curves(metric_history, f'{args.dataset_name} Sparse-Direct ADE/FDE', curve_path)
+
+                if best_val_ade > sparse_direct_metrics['sparse_direct_causal_ade']:
+                    best_val_ade = sparse_direct_metrics['sparse_direct_causal_ade']
+                    best_val_fde = sparse_direct_metrics['sparse_direct_causal_fde']
+
+                    ensure_parent_dir(args.sparse_direct_model_path)
+                    torch.save({
+                        'model_state_dict': model.state_dict(),
+                        'optimizer_state_dict': optimizer.state_dict(),
+                    }, args.sparse_direct_model_path)
+                    print("Saved sparse-direct model to:\n{}".format(args.sparse_direct_model_path))
+
+                epoch_time = time.time() - start_time
+                print(f"Time taken for sparse-direct {args.dataset_name} epoch {epoch}: {epoch_time:.2f} seconds")
+                logger.info("Sparse-Direct Train Loss {}".format(train_loss))
+                logger.info("Sparse-Direct Overall Loss {}".format(overall_loss))
+                logger.info("Sparse-Direct Dest Loss {}".format(dest_loss))
+                logger.info("Sparse-Direct Train ADE {}".format(train_ade))
+                logger.info("Sparse-Direct Train FDE {}".format(train_fde))
+                logger.info("Val Sparse-Direct Dense ADE {}".format(sparse_direct_metrics['dense_ade']))
+                logger.info("Val Sparse-Direct Dense FDE {}".format(sparse_direct_metrics['dense_fde']))
+                logger.info("Val Sparse-Direct Causal ADE {}".format(sparse_direct_metrics['sparse_direct_causal_ade']))
+                logger.info("Val Sparse-Direct Causal FDE {}".format(sparse_direct_metrics['sparse_direct_causal_fde']))
+                logger.info("Val Best Sparse-Direct ADE {}".format(best_val_ade))
+                logger.info("Val Best Sparse-Direct FDE {}".format(best_val_fde))
+                logger.info("Sparse-Direct Curve {}".format(curve_path))
+                logger.info("----->learning rate {}".format(optimizer.param_groups[0]['lr']))
+
+                scheduler.step()
+            return
+
         if not args.use_sparse_adapter:
             model = build_backbone()
             curve_path = os.path.join(output_dir, f'{args.dataset_name}_backbone_ade_fde.png')
@@ -2012,6 +2347,40 @@ def main():
                 break
 
     def run_eval(args):
+        if args.sparse_direct_mode:
+            sparse_direct_model = build_sparse_direct_model()
+            load_checkpoint(sparse_direct_model, args.sparse_direct_model_path)
+            sparse_direct_metrics = test_sparse_direct(
+                sparse_direct_model,
+                test_dl,
+                test_dataset,
+                args.n_values,
+                sparse_seed=args.sparse_eval_seed if args.fixed_sparse_test else None,
+            )
+            logger.info("{}, sparse-direct dense test ADE {}".format(args.dataset_name, sparse_direct_metrics['dense_ade']))
+            logger.info("{}, sparse-direct dense test FDE {}".format(args.dataset_name, sparse_direct_metrics['dense_fde']))
+            logger.info("{}, sparse-direct causal ADE {}".format(args.dataset_name, sparse_direct_metrics['sparse_direct_causal_ade']))
+            logger.info("{}, sparse-direct causal FDE {}".format(args.dataset_name, sparse_direct_metrics['sparse_direct_causal_fde']))
+
+            if os.path.exists(args.model_path):
+                dense_backbone = build_backbone()
+                load_checkpoint(dense_backbone, args.model_path)
+                dense_ade, dense_fde = test(dense_backbone, test_dl, test_dataset, args.sub_goal_indexes, args.n_values)
+                legacy_sparse_metrics = test_sparse(
+                    dense_backbone,
+                    None,
+                    test_dl,
+                    test_dataset,
+                    best_of_n=args.n_values,
+                    sparse_seed=args.sparse_eval_seed if args.fixed_sparse_test else None,
+                    baselines_override=['direct'],
+                )
+                logger.info("{}, dense test ADE {}".format(args.dataset_name, dense_ade))
+                logger.info("{}, dense test FDE {}".format(args.dataset_name, dense_fde))
+                logger.info("{}, sparse direct ADE {}".format(args.dataset_name, legacy_sparse_metrics['direct']['ade']))
+                logger.info("{}, sparse direct FDE {}".format(args.dataset_name, legacy_sparse_metrics['direct']['fde']))
+            return
+
         backbone = build_backbone()
         load_checkpoint(backbone, args.model_path)
 
