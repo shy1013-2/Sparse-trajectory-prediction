@@ -1001,8 +1001,22 @@ def main():
         if directory:
             os.makedirs(directory, exist_ok=True)
 
+    def torch_load_checkpoint(ckpt_path):
+        map_location = torch.device('cuda')
+        try:
+            return torch.load(ckpt_path, map_location=map_location)
+        except pickle.UnpicklingError as exc:
+            if 'Weights only load failed' not in str(exc):
+                raise
+            logger.info(
+                "Checkpoint {} requires full pickle loading under this PyTorch version; retrying with weights_only=False.".format(
+                    ckpt_path
+                )
+            )
+            return torch.load(ckpt_path, map_location=map_location, weights_only=False)
+
     def load_checkpoint(module, ckpt_path, state_key='model_state_dict'):
-        ckpt = torch.load(ckpt_path, map_location=torch.device('cuda'))
+        ckpt = torch_load_checkpoint(ckpt_path)
         if isinstance(ckpt, dict) and state_key in ckpt:
             module.load_state_dict(ckpt[state_key])
         else:
@@ -1010,7 +1024,7 @@ def main():
         return ckpt
 
     def load_partial_checkpoint(module, ckpt_path, state_key='model_state_dict', skip_prefixes=()):
-        ckpt = torch.load(ckpt_path, map_location=torch.device('cuda'))
+        ckpt = torch_load_checkpoint(ckpt_path)
         if isinstance(ckpt, dict) and state_key in ckpt:
             source_state = ckpt[state_key]
         else:
@@ -1071,6 +1085,60 @@ def main():
         batch_ids = torch.arange(observed_abs.shape[0], device=observed_abs.device)
         return observed_abs[batch_ids, last_valid_idx].unsqueeze(1)
 
+    def compute_sparse_motion_features(observed_rel, frame_index, valid_mask):
+        batch_size, seq_len, _ = observed_rel.shape
+        dtype = observed_rel.dtype
+        device = observed_rel.device
+
+        velocity = torch.zeros_like(observed_rel)
+        acceleration = torch.zeros_like(observed_rel)
+        time_since_last_valid = torch.zeros(batch_size, seq_len, 1, dtype=dtype, device=device)
+
+        last_valid_pos = torch.zeros(batch_size, 3, dtype=dtype, device=device)
+        last_valid_time = torch.zeros(batch_size, dtype=dtype, device=device)
+        last_velocity = torch.zeros(batch_size, 3, dtype=dtype, device=device)
+        has_last_valid = torch.zeros(batch_size, dtype=torch.bool, device=device)
+        has_last_velocity = torch.zeros(batch_size, dtype=torch.bool, device=device)
+
+        total_span = (frame_index[:, -1] - frame_index[:, 0]).to(dtype).clamp_min(1.0)
+
+        for step in range(seq_len):
+            current_valid = valid_mask[:, step] > 0.5
+            current_time = frame_index[:, step].to(dtype)
+            current_pos = observed_rel[:, step, :]
+
+            if step > 0:
+                since_last = torch.where(
+                    has_last_valid,
+                    (current_time - last_valid_time) / total_span,
+                    torch.zeros_like(current_time),
+                )
+                time_since_last_valid[:, step, 0] = since_last
+
+            valid_with_history = current_valid & has_last_valid
+            if valid_with_history.any():
+                dt = (current_time[valid_with_history] - last_valid_time[valid_with_history]).clamp_min(1.0).unsqueeze(1)
+                current_velocity = (current_pos[valid_with_history] - last_valid_pos[valid_with_history]) / dt
+                velocity[valid_with_history, step, :] = current_velocity
+
+                valid_with_velocity = valid_with_history.clone()
+                valid_with_velocity[valid_with_history] = has_last_velocity[valid_with_history]
+                if valid_with_velocity.any():
+                    dt_acc = (current_time[valid_with_velocity] - last_valid_time[valid_with_velocity]).clamp_min(1.0).unsqueeze(1)
+                    acceleration[valid_with_velocity, step, :] = (
+                        velocity[valid_with_velocity, step, :] - last_velocity[valid_with_velocity]
+                    ) / dt_acc
+
+            if current_valid.any():
+                last_valid_pos[current_valid] = current_pos[current_valid]
+                last_valid_time[current_valid] = current_time[current_valid]
+                last_velocity[current_valid] = velocity[current_valid, step, :]
+                has_last_velocity[current_valid] = has_last_valid[current_valid]
+                has_last_valid[current_valid] = True
+                time_since_last_valid[current_valid, step, 0] = 0.0
+
+        return velocity, acceleration, time_since_last_valid
+
     def convert_to_relative(observed_abs, future_abs):
         reference = observed_abs[:, -1:, :]
         observed_rel = (observed_abs - reference) * args.data_scale
@@ -1084,12 +1152,16 @@ def main():
         observed_rel = observed_rel * valid_mask.unsqueeze(-1)
         future_rel = (future_abs - reference) * args.data_scale
         relative_time, delta_t = compute_time_features(frame_index)
+        velocity, acceleration, time_since_last_valid = compute_sparse_motion_features(observed_rel, frame_index, valid_mask)
         sparse_features = torch.cat(
             (
                 observed_rel,
                 valid_mask.unsqueeze(-1),
                 relative_time.unsqueeze(-1),
                 delta_t.unsqueeze(-1),
+                velocity,
+                acceleration,
+                time_since_last_valid,
             ),
             dim=-1,
         )
@@ -1274,7 +1346,7 @@ def main():
             args.past_length,
             args.future_length,
             sparse_direct=True,
-            past_input_dim=6,
+            past_input_dim=13,
             sparse_hidden_dim=args.sparse_direct_hidden_dim,
             sparse_num_layers=args.sparse_direct_num_layers,
             sparse_dropout=args.sparse_direct_dropout,
@@ -2353,6 +2425,8 @@ def main():
 
             best_val_ade = float('inf')
             best_val_fde = float('inf')
+            best_epoch = -1
+            epochs_without_improve = 0
             val_sparse_seed = args.sparse_val_seed if args.fixed_sparse_val else None
 
             for epoch in range(args.num_epochs):
@@ -2365,16 +2439,24 @@ def main():
                 metric_history['val_fde'].append(sparse_direct_metrics['sparse_direct_causal_fde'])
                 plot_metric_curves(metric_history, f'{args.dataset_name} Sparse-Direct ADE/FDE', curve_path)
 
-                if best_val_ade > sparse_direct_metrics['sparse_direct_causal_ade']:
+                improved = sparse_direct_metrics['sparse_direct_causal_ade'] < (best_val_ade - args.early_stop_min_delta)
+                if improved:
                     best_val_ade = sparse_direct_metrics['sparse_direct_causal_ade']
                     best_val_fde = sparse_direct_metrics['sparse_direct_causal_fde']
+                    best_epoch = epoch
+                    epochs_without_improve = 0
 
                     ensure_parent_dir(args.sparse_direct_model_path)
                     torch.save({
                         'model_state_dict': model.state_dict(),
                         'optimizer_state_dict': optimizer.state_dict(),
+                        'best_epoch': best_epoch,
+                        'best_val_ade': best_val_ade,
+                        'best_val_fde': best_val_fde,
                     }, args.sparse_direct_model_path)
                     print("Saved sparse-direct model to:\n{}".format(args.sparse_direct_model_path))
+                elif epoch + 1 >= args.early_stop_min_epochs:
+                    epochs_without_improve += 1
 
                 epoch_time = time.time() - start_time
                 print(f"Time taken for sparse-direct {args.dataset_name} epoch {epoch}: {epoch_time:.2f} seconds")
@@ -2389,10 +2471,19 @@ def main():
                 logger.info("Val Sparse-Direct Causal FDE {}".format(sparse_direct_metrics['sparse_direct_causal_fde']))
                 logger.info("Val Best Sparse-Direct ADE {}".format(best_val_ade))
                 logger.info("Val Best Sparse-Direct FDE {}".format(best_val_fde))
+                logger.info("Best Sparse-Direct Epoch {}".format(best_epoch))
+                logger.info("Sparse-Direct Early Stop Counter {}".format(epochs_without_improve))
                 logger.info("Sparse-Direct Curve {}".format(curve_path))
                 logger.info("----->learning rate {}".format(optimizer.param_groups[0]['lr']))
 
                 scheduler.step()
+                if epoch + 1 >= args.early_stop_min_epochs and epochs_without_improve >= args.early_stop_patience:
+                    logger.info(
+                        "Sparse-direct early stopping triggered at epoch {}. Best epoch: {}, best val ADE: {}, best val FDE: {}".format(
+                            epoch, best_epoch, best_val_ade, best_val_fde
+                        )
+                    )
+                    break
             return
 
         if not args.use_sparse_adapter:
