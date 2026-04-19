@@ -1318,6 +1318,35 @@ def main():
         ade, fde = compute_ade_fde(predicted_future_abs, future_abs.double().cuda())
         return predicted_future_abs.detach().cpu(), ade, fde
 
+    def predict_best_future_abs_sparse_direct(model, observed_abs, future_abs, frame_index, valid_mask, best_of_n=20):
+        sparse_features, future_rel, reference = prepare_sparse_direct_inputs(observed_abs, future_abs, frame_index, valid_mask)
+        sparse_features = sparse_features.double().cuda()
+        future_rel = future_rel.double().cuda()
+        reference = reference.double().cuda()
+        future_np = future_rel.detach().cpu().numpy()
+        plan = future_np[:, args.sub_goal_indexes, :].reshape(future_np.shape[0], -1)
+        all_plan_errs = []
+        all_plans = []
+
+        for _ in range(max(best_of_n, 1)):
+            plan_recon = model.forward(sparse_features, mask=None)
+            plan_recon = plan_recon.detach().cpu().numpy()
+            all_plans.append(plan_recon)
+            all_plan_errs.append(np.linalg.norm(plan_recon - plan, axis=-1))
+
+        all_plan_errs = np.array(all_plan_errs)
+        all_plans = np.array(all_plans)
+        indices = np.argmin(all_plan_errs, axis=0)
+        best_plan = all_plans[indices, np.arange(sparse_features.shape[0]), :]
+        best_plan = torch.DoubleTensor(best_plan).cuda()
+
+        with torch.no_grad():
+            predicted_future_rel = model.predict(sparse_features, best_plan).view(-1, args.future_length, 3)
+            predicted_future_abs = absolute_future(predicted_future_rel, reference)
+
+        ade, fde = compute_ade_fde(predicted_future_abs, future_abs.double().cuda())
+        return predicted_future_abs.detach().cpu(), ade, fde
+
     def plot_metric_curves(metric_history, title, output_path):
         ensure_parent_dir(output_path)
         epochs = np.arange(1, len(metric_history['train_ade']) + 1)
@@ -1447,7 +1476,7 @@ def main():
 
         if unavailable:
             ax.plot(original_traj[:, 0], original_traj[:, 1], original_traj[:, 2], linestyle='--', color='#b8b8b8', linewidth=1.6, alpha=0.7)
-            ax.text2D(0.22, 0.5, 'Adapter unavailable', transform=ax.transAxes, fontsize=12)
+            ax.text2D(0.22, 0.5, 'Result unavailable', transform=ax.transAxes, fontsize=12)
             add_start_end_markers(ax, original_traj)
             return
 
@@ -1514,6 +1543,15 @@ def main():
         adapter.eval()
         return adapter
 
+    def load_sparse_direct_model():
+        if not args.sparse_direct_model_path or not os.path.exists(args.sparse_direct_model_path):
+            logger.info("Sparse-direct checkpoint not found at {}. Sparse-direct visualization will be marked unavailable.".format(args.sparse_direct_model_path))
+            return None
+        model = build_sparse_direct_model()
+        load_checkpoint(model, args.sparse_direct_model_path)
+        model.eval()
+        return model
+
     def predict_long_trajectory_windows(backbone, observed_sequence, ground_truth_sequence, playback_indices, branch_name):
         predictions = []
         ade_sum = 0.0
@@ -1542,6 +1580,43 @@ def main():
             'fde': fde_sum / count,
         }
 
+    def predict_long_trajectory_windows_sparse_direct(model, observed_sequence, frame_sequence, ground_truth_sequence, valid_mask_sequence, playback_indices, branch_name):
+        predictions = []
+        ade_sum = 0.0
+        fde_sum = 0.0
+        best_of_n = resolve_best_of_n()
+
+        for frame_idx in playback_indices:
+            obs_start = frame_idx - args.past_length + 1
+            obs_end = frame_idx + 1
+            future_start = frame_idx + 1
+            future_end = future_start + args.future_length
+            observed_abs = observed_sequence[obs_start:obs_end].unsqueeze(0)
+            future_abs = ground_truth_sequence[future_start:future_end].unsqueeze(0)
+            frame_index = frame_sequence[obs_start:obs_end].unsqueeze(0)
+            valid_mask = valid_mask_sequence[obs_start:obs_end].unsqueeze(0)
+
+            set_seed(args.viz_seed + frame_idx * 17)
+            predicted_future_abs, ade, fde = predict_best_future_abs_sparse_direct(
+                model,
+                observed_abs,
+                future_abs,
+                frame_index,
+                valid_mask,
+                best_of_n=best_of_n,
+            )
+            predictions.append(predicted_future_abs[0].detach().cpu().numpy())
+            ade_sum += ade
+            fde_sum += fde
+
+        count = max(len(playback_indices), 1)
+        return {
+            'name': branch_name,
+            'predictions': predictions,
+            'ade': ade_sum / count,
+            'fde': fde_sum / count,
+        }
+
     def configure_dynamic_axis(ax, center_point, title):
         ax.set_title(title, fontsize=11, pad=10)
         ax.set_xlabel('X Axis')
@@ -1558,25 +1633,26 @@ def main():
         configure_dynamic_axis(ax, current_actual, panel_title)
 
         if unavailable:
-            ax.text2D(0.18, 0.5, 'Adapter unavailable', transform=ax.transAxes, fontsize=12)
+            ax.text2D(0.18, 0.5, 'Result unavailable', transform=ax.transAxes, fontsize=12)
             ax.plot(original_traj[:frame_idx + 1, 0], original_traj[:frame_idx + 1, 1], original_traj[:frame_idx + 1, 2], color='#b8b8b8', linestyle='--', linewidth=1.6, alpha=0.7)
             return
 
         history_until_now = display_traj[:frame_idx + 1]
-        history_color = '#d97706' if panel_title == 'Sparse' else 'royalblue'
+        sparse_titles = {'Sparse', 'Legacy Sparse Direct', 'Sparse-Direct Causal'}
+        history_color = '#d97706' if panel_title in sparse_titles else 'royalblue'
         ax.plot(history_until_now[:, 0], history_until_now[:, 1], history_until_now[:, 2], color=history_color, linewidth=2.2 if panel_title == 'Sparse' else 2.0, alpha=0.72, label='History (Line)')
 
         valid_history_mask = valid_mask[:frame_idx + 1] > 0.5
         history_points = original_traj[:frame_idx + 1][valid_history_mask]
         if history_points.size > 0:
             ax.scatter(history_points[:, 0], history_points[:, 1], history_points[:, 2], color=history_color, s=18, alpha=0.9, label='History (Points)')
-        if panel_title == 'Sparse':
+        if panel_title in sparse_titles:
             dropped_points = original_traj[:frame_idx + 1][~valid_history_mask]
             if dropped_points.size > 0:
                 ax.scatter(dropped_points[:, 0], dropped_points[:, 1], dropped_points[:, 2], color='#9ca3af', marker='x', s=28, alpha=0.95, label='Dropped Points')
 
-        current_color = 'blue' if valid_mask[frame_idx] > 0.5 or panel_title != 'Sparse' else '#6b7280'
-        current_point = current_actual if panel_title == 'Sparse' else history_until_now[-1]
+        current_color = 'blue' if valid_mask[frame_idx] > 0.5 or panel_title not in sparse_titles else '#6b7280'
+        current_point = current_actual if panel_title in sparse_titles else history_until_now[-1]
         ax.scatter(current_point[0], current_point[1], current_point[2], color=current_color, s=95, edgecolors='white', zorder=5, label='Current Pos')
 
         n_steps = min(args.headlight_steps, len(gt_future))
@@ -1630,6 +1706,70 @@ def main():
         frames[0].save(output_path, format='GIF', append_images=frames[1:], save_all=True, duration=max(1000 // max(args.gif_fps, 1), 1), loop=0)
         plt.close(fig)
 
+    def save_sparse_direct_overview(output_path, original_traj, valid_mask, sparse_display, legacy_display, sparse_direct_display, meta_title):
+        fig = plt.figure(figsize=(15, 12))
+        axes = [
+            fig.add_subplot(2, 2, 1, projection='3d'),
+            fig.add_subplot(2, 2, 2, projection='3d'),
+            fig.add_subplot(2, 2, 3, projection='3d'),
+            fig.add_subplot(2, 2, 4, projection='3d'),
+        ]
+        render_static_long_panel(axes[0], 'Original Long Trajectory', original_traj, np.ones_like(valid_mask))
+        render_static_long_panel(axes[1], 'Sparse Long Trajectory', original_traj, valid_mask)
+        render_static_long_panel(axes[2], 'Legacy Sparse Direct', original_traj, valid_mask, legacy_display)
+        if sparse_direct_display is None:
+            render_static_long_panel(axes[3], 'Sparse-Direct Causal', original_traj, valid_mask, unavailable=True)
+        else:
+            render_static_long_panel(axes[3], 'Sparse-Direct Causal', original_traj, valid_mask, sparse_direct_display)
+        handles, labels = axes[2].get_legend_handles_labels()
+        if handles:
+            fig.legend(handles, labels, loc='upper center', ncol=4, frameon=False, bbox_to_anchor=(0.5, 0.98))
+        fig.suptitle(meta_title, fontsize=14, y=0.995)
+        plt.tight_layout(rect=[0, 0, 1, 0.96])
+        ensure_parent_dir(output_path)
+        fig.savefig(output_path, dpi=180)
+        plt.close(fig)
+
+    def save_sparse_direct_dynamic_gif(output_path, panel_sequences, panel_predictions, ground_truth_futures, playback_indices, meta_title):
+        fig = plt.figure(figsize=(12, 6))
+        axes = [
+            fig.add_subplot(1, 2, 1, projection='3d'),
+            fig.add_subplot(1, 2, 2, projection='3d'),
+        ]
+        frames = []
+        panel_layout = [('Legacy Sparse Direct', 'legacy_sparse_direct'), ('Sparse-Direct Causal', 'sparse_direct')]
+
+        for local_idx, frame_idx in enumerate(playback_indices):
+            for ax in axes:
+                ax.cla()
+            fig.suptitle('{} | Frame {}/{} | Track Index {}'.format(meta_title, local_idx + 1, len(playback_indices), frame_idx), fontsize=14, y=0.98)
+            gt_future = ground_truth_futures[local_idx]
+            for ax, (title, key) in zip(axes, panel_layout):
+                panel_data = panel_sequences[key]
+                unavailable = panel_predictions.get(key) is None
+                render_dynamic_panel(
+                    ax,
+                    title,
+                    panel_data.get('display'),
+                    panel_sequences['original']['display'],
+                    panel_data.get('valid_mask'),
+                    frame_idx,
+                    gt_future,
+                    gt_future if unavailable else panel_predictions[key][local_idx],
+                    unavailable=unavailable,
+                )
+
+            buffer = io.BytesIO()
+            plt.tight_layout(rect=[0, 0, 1, 0.96])
+            plt.savefig(buffer, format='png', dpi=140)
+            buffer.seek(0)
+            frames.append(Image.open(buffer).copy())
+            buffer.close()
+
+        ensure_parent_dir(output_path)
+        frames[0].save(output_path, format='GIF', append_images=frames[1:], save_all=True, duration=max(1000 // max(args.gif_fps, 1), 1), loop=0)
+        plt.close(fig)
+
     def visualize_sparse_pipeline(args):
         nonlocal axis_limits
 
@@ -1642,6 +1782,83 @@ def main():
         backbone = build_backbone()
         load_checkpoint(backbone, args.model_path)
         backbone.eval()
+
+        if args.sparse_direct_mode:
+            sparse_direct_model = load_sparse_direct_model()
+            original_traj = original_tensor[0].float()
+            sparse_traj = sparse_tensor[0].float()
+            valid_mask = valid_mask_tensor[0].detach().cpu().numpy()
+
+            original_display = original_traj.detach().cpu().numpy()
+            sparse_display = original_display.copy()
+            sparse_display[valid_mask < 0.5] = np.nan
+
+            axis_limits = compute_axis_limits(original_display)
+            playback_indices = list(range(args.past_length - 1, len(original_display) - args.future_length))
+            playback_indices = playback_indices[:max(args.max_frames_to_record, 1)]
+            if not playback_indices:
+                raise ValueError("No valid playback frames were found for the selected trajectory.")
+
+            ground_truth_futures = [original_display[idx + 1: idx + 1 + args.future_length] for idx in playback_indices]
+            panel_sequences = {
+                'original': {'display': original_display, 'valid_mask': np.ones(len(original_display), dtype=np.float32)},
+                'legacy_sparse_direct': {'display': sparse_display, 'valid_mask': valid_mask},
+                'sparse_direct': {'display': sparse_display, 'valid_mask': valid_mask},
+            }
+
+            metrics = {}
+            predictions = {}
+            legacy_branch = predict_long_trajectory_windows(backbone, sparse_traj, original_traj, playback_indices, 'legacy_sparse_direct')
+            metrics['legacy_sparse_direct'] = {'ade': float(legacy_branch['ade']), 'fde': float(legacy_branch['fde'])}
+            predictions['legacy_sparse_direct'] = legacy_branch['predictions']
+
+            if sparse_direct_model is None:
+                metrics['sparse_direct'] = None
+                predictions['sparse_direct'] = None
+            else:
+                frame_sequence = frame_tensor[0].float()
+                valid_mask_sequence = valid_mask_tensor[0].float()
+                sparse_direct_branch = predict_long_trajectory_windows_sparse_direct(
+                    sparse_direct_model,
+                    original_traj,
+                    frame_sequence,
+                    original_traj,
+                    valid_mask_sequence,
+                    playback_indices,
+                    'sparse_direct',
+                )
+                metrics['sparse_direct'] = {'ade': float(sparse_direct_branch['ade']), 'fde': float(sparse_direct_branch['fde'])}
+                predictions['sparse_direct'] = sparse_direct_branch['predictions']
+
+            agent_token = format_agent_token(args.agent_id)
+            output_root = args.viz_output_dir
+            if not output_root:
+                output_root = os.path.join(output_dir, 'long_trajectory_visualizations', '{}_agent_{}'.format(os.path.splitext(os.path.basename(args.trajectory_file))[0], agent_token))
+            os.makedirs(output_root, exist_ok=True)
+
+            gif_path = os.path.join(output_root, 'agent_{}_sparse_direct_compare.gif'.format(agent_token))
+            summary_path = os.path.join(output_root, 'agent_{}_sparse_direct_summary.json'.format(agent_token))
+
+            meta_title = '{} | Agent {} | Points {}'.format(os.path.basename(args.trajectory_file), agent_token, len(original_display))
+            save_sparse_direct_dynamic_gif(gif_path, panel_sequences, predictions, ground_truth_futures, playback_indices, meta_title)
+
+            summary = {
+                'trajectory_file': os.path.abspath(args.trajectory_file),
+                'agent_id': float(args.agent_id),
+                'total_points': int(len(original_display)),
+                'playback_frames': int(len(playback_indices)),
+                'playback_start_index': int(playback_indices[0]),
+                'playback_end_index': int(playback_indices[-1]),
+                'missing_indices': np.where(valid_mask < 0.5)[0].tolist(),
+                'metrics': metrics,
+                'gif_path': gif_path,
+            }
+            with open(summary_path, 'w', encoding='utf-8') as file_obj:
+                json.dump(summary, file_obj, indent=2, ensure_ascii=False)
+
+            logger.info("Sparse-direct compare GIF saved to {}".format(gif_path))
+            logger.info("Sparse-direct visualization summary saved to {}".format(summary_path))
+            return
 
         adapter = load_sparse_adapter()
         adapter_tensor = None

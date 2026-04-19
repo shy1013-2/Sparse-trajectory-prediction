@@ -68,3 +68,18 @@ python -u lbebm3D.py \
   --lstm_layers 1 \
   --state_layers 3 \
   | tee run_logs/sparse_direct_scene5_test.log
+
+# vis
+python visualize_sparse_pipeline.py \
+  --sparse_direct_mode \
+  --trajectory_file ./dataset/3Dscene1/test/3D_scene01_test01.txt \
+  --agent_id 2 \
+  --model_path ./saved_models/lbebm3D_scene1.pt \
+  --sparse_direct_model_path ./saved_models/sparse_direct_scene1.pt \
+  --device 0 \
+  --lstm_layers 1 \
+  --state_layers 3 \
+  --n_values 20 \
+  --max_frames_to_record 120 \
+  --viz_output_dir ./output/viz_sparse_direct_agent2
+
