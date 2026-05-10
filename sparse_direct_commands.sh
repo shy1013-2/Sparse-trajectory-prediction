@@ -64,13 +64,13 @@ python -u lbebm3D.py \
 python -u lbebm3D.py \
   --test_mode \
   --sparse_direct_mode \
-  --dataset_name 3Dscene5 \
+  --dataset_name 3Dscene7 \
   --model_path ./saved_models/lbebm3D_scene1.pt \
   --sparse_direct_model_path ./saved_models/sparse_direct_scene1_v2.pt \
   --device 0 \
   --lstm_layers 1 \
   --state_layers 3 \
-  | tee run_logs/sparse_direct_scene5_v2_test.log
+  | tee run_logs/sparse_direct_scene7_v2_test.log
 
 # Sparse-direct v2 visualization
 python visualize_sparse_pipeline.py \
@@ -79,9 +79,24 @@ python visualize_sparse_pipeline.py \
   --agent_id 2 \
   --model_path ./saved_models/lbebm3D_scene1.pt \
   --sparse_direct_model_path ./saved_models/sparse_direct_scene1_v2.pt \
+    --sparse_min_burst 6\
+  --sparse_max_burst 10\
   --device 0 \
   --lstm_layers 1 \
   --state_layers 3 \
   --n_values 20 \
   --max_frames_to_record 120 \
-  --viz_output_dir ./output/viz_sparse_direct_v2_agent2
+  --viz_output_dir ./output/viz_sparse_direct_v2_agent2_burst
+
+python -u lbebm3D.py \
+  --test_mode \
+  --sparse_direct_mode \
+  --sparse_random_rate 0.1 \
+  --sparse_burst_rate 0.05 \
+  --dataset_name 3Dscene1 \
+  --model_path ./saved_models/lbebm3D_scene1.pt \
+  --sparse_direct_model_path ./saved_models/sparse_direct_scene1_v2.pt \
+  --device 0 \
+  --lstm_layers 1 \
+  --state_layers 3 \
+  | tee run_logs/sparse_direct_scene1_v2_burst610_test.log

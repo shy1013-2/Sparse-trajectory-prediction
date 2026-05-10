@@ -1,4 +1,7 @@
 .codex
+sparse_direct_experiment_plan.md
+Experiments/
+*.md
 
 # Python
 __pycache__/
